@@ -1,0 +1,28 @@
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+    if (htim->Instance == TIM2)
+    {
+        displayCounter++;
+
+        if (displayCounter >= DISPLAY_SWITCH_TICKS)
+        {
+            displayCounter = 0;
+
+            update7SEG(index_led++);
+
+            if (index_led >= MAX_LED)
+            {
+                index_led = 0;
+            }
+        }
+
+        ledCounter++;
+
+        if (ledCounter >= LED_BLINK_TICKS)
+        {
+            ledCounter = 0;
+
+            HAL_GPIO_TogglePin(DOT_GPIO_Port, DOT_Pin);
+        }
+    }
+}

@@ -1,0 +1,12 @@
+main.c:84:6:display7SEG	88	static
+main.c:127:6:turnOffAll7SEG	8	static
+main.c:136:6:update7SEG	16	static
+main.c:170:6:updateClockBuffer	4	static
+main.c:179:6:setTimer0	16	static
+main.c:185:6:timer_run	4	static
+main.c:200:5:main	8	static
+main.c:272:6:SystemClock_Config	72	static
+main.c:308:13:MX_TIM2_Init	32	static
+main.c:353:13:MX_GPIO_Init	32	static
+main.c:391:6:HAL_TIM_PeriodElapsedCallback	16	static
+main.c:421:6:Error_Handler	4	static,ignoring_inline_asm
