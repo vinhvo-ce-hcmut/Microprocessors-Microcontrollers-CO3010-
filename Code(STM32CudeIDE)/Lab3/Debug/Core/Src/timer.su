@@ -1,0 +1,4 @@
+timer.c:9:6:setTimer	16	static
+timer.c:16:15:isTimerExpired	16	static
+timer.c:22:6:timerRun	16	static
+timer.c:32:6:HAL_TIM_PeriodElapsedCallback	16	static

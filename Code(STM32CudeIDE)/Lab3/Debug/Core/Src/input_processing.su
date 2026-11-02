@@ -1,0 +1,4 @@
+input_processing.c:25:16:button_event	16	static
+input_processing.c:55:16:currentDuration	4	static
+input_processing.c:65:13:applyValue	8	static
+input_processing.c:77:6:fsm_for_input_processing	16	static

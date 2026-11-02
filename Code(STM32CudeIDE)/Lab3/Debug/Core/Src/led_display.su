@@ -1,0 +1,9 @@
+led_display.c:24:13:enableDigit	16	static
+led_display.c:31:6:display7SEG	16	static
+led_display.c:37:6:updateBuffer	24	static
+led_display.c:42:6:scan7SEG	16	static
+led_display.c:52:6:led_display_init	8	static
+led_display.c:59:6:led_display_run	16	static
+led_display.c:67:13:writeRoad	16	static
+led_display.c:79:6:setRoad	16	static
+led_display.c:83:6:setAllLights	16	static
