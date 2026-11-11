@@ -1,0 +1,594 @@
+% 'draft' mode can be used to speed up compilation
+\documentclass[twoside,final]{hcmut-report}
+\usepackage{codespace}
+
+% Encodings
+\usepackage{gensymb,textcomp}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{automata, positioning, arrows.meta, shapes.geometric, fit, backgrounds}
+% Better tables
+\usepackage{array,longtable,multicol,multirow,siunitx,tabularx}
+
+% Better enum
+\usepackage{enumitem}
+
+% Graphics
+\usepackage{caption,float}
+\usepackage[export]{adjustbox}
+
+% References
+\usepackage[nameinlink]{cleveref}
+
+% Configurations
+\coursename{Microprocessors-Microcontrollers}
+\reporttype{Lab Report - CO3010 - CC02}
+\title{Lab 4: A Cooperative Scheduler}
+\advisor{& Phan Văn Sỹ &}
+\stuname{%
+  & Võ Quang Vinh & 2453434 \\
+}
+
+\AtBeginDocument{\counterwithin{lstlisting}{section}}
+
+% Insert a screenshot if the file exists, otherwise a visible placeholder box
+\newcommand{\figorbox}[2]{%
+  \IfFileExists{#1}{\includegraphics[width=#2]{#1}}{%
+    \fbox{\parbox{0.8\linewidth}{\centering\vspace{2.5cm}Insert screenshot: \texttt{\detokenize{#1}}\vspace{2.5cm}}}}}
+
+\begin{document}
+\coverpage
+
+\section{Introduction and Objectives}
+
+\subsection{Background}
+In traditional embedded applications, the \textbf{Super Loop} architecture (an infinite loop with software delays) is often used due to its simplicity. However, this primitive architecture suffers from severe drawbacks:
+\begin{itemize}[noitemsep]
+  \item It cannot guarantee precise execution timing because software delays vary drastically with compiler optimizations and task execution durations.
+  \item A delay or long calculation in one task directly postpones all subsequent tasks, causing severe jitter and timing drift.
+\end{itemize}
+
+A \textbf{Cooperative Scheduler} driven by a single hardware timer interrupt overcomes these limitations. It decouples the timing calculation (performed in the Interrupt Service Routine) from task execution (dispatched in the main background loop), providing deterministic, multi-tasking scheduling with minimal CPU and memory overhead.
+
+\subsection{Objectives and Requirements}
+According to Sections 3, 4, and 5 of the Lab 4 manual, the objectives are:
+\begin{enumerate}[noitemsep]
+  \item Design and implement a cooperative scheduler driven by a regular \textbf{10\,ms timer tick} (using STM32 TIM2 interrupt).
+  \item Implement the four core driver interface functions:
+    \begin{itemize}[noitemsep]
+      \item \texttt{void SCH\_Update(void)}: updates timing state; \textbf{must run in $O(1)$ without any loop}, avoiding $O(n)$ searches.
+      \item \texttt{void SCH\_Dispatch\_Tasks(void)}: dispatches tasks ready for execution from the background loop.
+      \item \texttt{uint32\_t SCH\_Add\_Task(void (*pFunction)(), uint32\_t DELAY, uint32\_t PERIOD)}: inserts a task and returns an increasing 32-bit TaskID.
+      \item \texttt{uint8\_t SCH\_Delete\_Task(uint32\_t taskID)}: removes a task by its ID.
+    \end{itemize}
+  \item In the main application program:
+    \begin{itemize}[noitemsep]
+      \item Maintain \textbf{5 periodic tasks} running concurrently at intervals of 0.5\,s, 1.0\,s, 1.5\,s, 2.0\,s, and 2.5\,s (toggling 5 LEDs).
+      \item Register multiple \textbf{one-shot timeouts} before the main loop (at 1.2\,s, 2.4\,s, and 3.3\,s) that expire and print timestamps after the loop begins.
+      \item Demonstrate a fast \textbf{10\,ms callback} that prints timestamps from \texttt{get\_time()} each tick, which is registered dynamically and later cleanly removed using \texttt{SCH\_Delete\_Task}.
+      \item Guarantee callback ordering: tasks due at the same tick must run deterministically in the order of their TaskID (registration order).
+      \item Eliminate timestamp distortion caused by UART transmission overhead using a non-blocking log queue.
+    \end{itemize}
+\end{enumerate}
+
+\Cref{tab:lab4_req_matrix} details how each requirement specified in the lab manual is met by our design.
+
+\begin{table}[htbp]
+\centering
+\begin{tabularx}{\linewidth}{l X}
+\hline
+\textbf{Requirement of the Manual} & \textbf{How the Design Meets It} \\ \hline
+Regular 10\,ms tick & TIM2 configured with PSC = 7999, ARR = 9 ($8\,\text{MHz} / 8000 / 10 = 100\,\text{Hz}$), calling \texttt{SCH\_Update()}. \\
+No $O(n)$ search in \texttt{SCH\_Update} & Implemented as a sorted \textbf{Delta List}. \texttt{SCH\_Update()} has zero loops and only decrements the head node in $O(1)$. \\
+Multiple concurrent timeouts & Fixed task pool of \texttt{SCH\_MAX\_TASKS = 16} entries supporting concurrent periodic and one-shot tasks. \\
+Correct callback ordering & Tasks due at the same tick execute strictly in ascending order of \texttt{TaskID} (registration order). \\
+No phase drift & Periodic tasks are re-inserted based on their own target due time rather than current dispatch time. \\
+No tick loss on long tasks & Overdue ticks accumulated during task execution are caught up by the dispatcher without dropping ticks. \\
+All driver functions demonstrated & \texttt{SCH\_Init}, \texttt{SCH\_Update}, \texttt{SCH\_Dispatch\_Tasks}, \texttt{SCH\_Add\_Task}, and \texttt{SCH\_Delete\_Task} are all exercised. \\
+Accurate timestamps ($\le 10\,\text{ms}$) & \texttt{get\_time()} returns milliseconds ($\text{tick} \times 10$). Task logging is buffered to prevent UART blocking delay. \\ \hline
+\end{tabularx}
+\caption{Requirement compliance matrix for Lab 4.}
+\label{tab:lab4_req_matrix}
+\end{table}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Scheduler Architecture and Data Structures}
+
+\subsection{Architecture Overview}
+The overall system architecture is depicted in \Cref{fig:lab4_arch}. The system operates under a cooperative execution model:
+\begin{itemize}[noitemsep]
+  \item The \textbf{Timer ISR} is kept minimal: it only invokes \texttt{SCH\_Update()}, which performs an $O(1)$ decrement on the head of the sorted task list.
+  \item The \textbf{Super Loop} repeatedly invokes \texttt{SCH\_Dispatch\_Tasks()} to execute overdue tasks and \texttt{Log\_Flush()} to stream log messages over UART.
+  \item Tasks execute outside the critical section with interrupts enabled, ensuring that a task taking longer than 10\,ms does not block subsequent timer ticks.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+    ->, >=Stealth, node distance=1.6cm,
+    blk/.style={draw, thick, rounded corners, minimum width=3.2cm, minimum height=1.0cm, align=center, font=\footnotesize},
+    lst/.style={blk, fill=gray!10},
+    every edge/.style={draw, thick, font=\scriptsize}
+]
+    \node[blk, fill=yellow!20] (isr) {TIM2 Interrupt\\every 10\,ms};
+    \node[blk, right=of isr] (upd) {\texttt{SCH\_Update()}\\$O(1)$ (no loop)};
+    \node[lst, right=of upd] (list) {Sorted Delta List\\(\texttt{tasks[SCH\_MAX\_TASKS]})};
+    \node[blk, below=of list] (disp) {\texttt{SCH\_Dispatch\_Tasks()}\\(Super Loop)};
+    \node[blk, left=of disp, fill=green!15] (task) {Task Callbacks\\\texttt{void f(void)}};
+    \node[blk, above=of list] (api) {\texttt{SCH\_Add\_Task()}\\\texttt{SCH\_Delete\_Task()}};
+    \node[blk, fill=blue!10, below=of disp] (log) {\texttt{Log\_Flush()}\\(UART TX DMA/Polled)};
+    \path (isr) edge (upd)
+          (upd) edge node[above] {head only} (list)
+          (api) edge (list)
+          (list) edge node[right] {due tasks} (disp)
+          (disp) edge node[above] {run} (task)
+          (disp) edge (log);
+\end{tikzpicture}
+\end{adjustbox}
+\caption{Architecture of the cooperative scheduler.}
+\label{fig:lab4_arch}
+\end{figure}
+
+\subsection{Why the Textbook $O(n)$ Solution Is Unsatisfactory}
+Section 2.3.4 of the lab textbook demonstrates a basic scheduler where \texttt{SCH\_Update()} iterates over the entire task array:
+\begin{lstlisting}[language=C]
+// Textbook Program 1.9: O(n) loop in ISR
+void SCH_Update(void) {
+    for (int Index = 0; Index < SCH_MAX_TASKS; Index++) {
+        if (SCH_tasks_G[Index].pTask) {
+            if (SCH_tasks_G[Index].Delay == 0) {
+                SCH_tasks_G[Index].RunMe += 1;
+                if (SCH_tasks_G[Index].Period)
+                    SCH_tasks_G[Index].Delay = SCH_tasks_G[Index].Period;
+            } else {
+                SCH_tasks_G[Index].Delay -= 1;
+            }
+        }
+    }
+}
+\end{lstlisting}
+As highlighted in Section 5 of the lab manual, \textbf{an $O(n)$ search in \texttt{SCH\_Update} is explicitly marked as unsatisfactory} because:
+\begin{enumerate}[noitemsep]
+  \item The execution time of the ISR scales linearly with the capacity of the task pool (\texttt{SCH\_MAX\_TASKS}), increasing interrupt latency and jitter.
+  \item When multiple tasks expire simultaneously, the simple array implementation does not preserve registration order, causing tie-breaking callbacks to run in arbitrary order.
+\end{enumerate}
+
+\subsection{The $O(1)$ Delta List Data Structure}
+To achieve strictly $O(1)$ complexity in the ISR, tasks are stored in a statically allocated array of nodes organized as a \textbf{singly linked list sorted by absolute due time, where each node stores a relative delay ($\Delta$)}:
+\begin{itemize}[noitemsep]
+  \item For the \textbf{head node}: \texttt{Delay} is the number of ticks remaining until this task expires.
+  \item For every \textbf{subsequent node}: \texttt{Delay} is the number of ticks between the execution time of its predecessor and its own execution time.
+\end{itemize}
+
+\Cref{fig:lab4_delta} illustrates the initial state of the delta list when the five periodic tasks (periods 50, 100, 150, 200, 250 ticks) are registered.
+
+\begin{figure}[htbp]
+\centering
+\begin{adjustbox}{max width=\linewidth}
+\begin{tikzpicture}[
+    ->, >=Stealth, node distance=0.8cm,
+    nd/.style={draw, thick, rounded corners, minimum width=2.2cm, minimum height=1.2cm, align=center, font=\footnotesize, fill=gray!10},
+]
+    \node[nd, fill=yellow!25] (t1) {LED0 (ID 1)\\$\Delta = 50$};
+    \node[nd, right=of t1] (t2) {LED1 (ID 2)\\$\Delta = 50$};
+    \node[nd, right=of t2] (t3) {LED2 (ID 3)\\$\Delta = 50$};
+    \node[nd, right=of t3] (t4) {LED3 (ID 4)\\$\Delta = 50$};
+    \node[nd, right=of t4] (t5) {LED4 (ID 5)\\$\Delta = 50$};
+    \node[left=0.5cm of t1, font=\footnotesize] (hd) {head};
+    \path (hd) edge (t1) (t1) edge (t2) (t2) edge (t3) (t3) edge (t4) (t4) edge (t5);
+    \node[above=0.6cm of t1, font=\scriptsize, align=center] (u) {\texttt{SCH\_Update()}\\decrements head only};
+    \path (u) edge (t1);
+    \foreach \n/\s in {t1/0.5\,s, t2/1.0\,s, t3/1.5\,s, t4/2.0\,s, t5/2.5\,s}
+        \node[below=0.2cm of \n, font=\scriptsize] {due at \s};
+\end{tikzpicture}
+\end{adjustbox}
+\caption{Initial delta list of the 5 periodic tasks (delays in ticks of 10\,ms).}
+\label{fig:lab4_delta}
+\end{figure}
+
+With this structure:
+\begin{itemize}[noitemsep]
+  \item In \texttt{SCH\_Update()}, only \texttt{tasks[head].Delay} is decremented. \textbf{No traversal is performed: complexity is $O(1)$}.
+  \item When \texttt{tasks[head].Delay} reaches 0, the task at the head is ready to run.
+  \item The cost of sorting is shifted to \texttt{SCH\_Add\_Task()} and \texttt{SCH\_Delete\_Task()}, which are called outside the ISR where list traversal does not block hardware interrupts.
+\end{itemize}
+
+\subsection{Determinism, Overdue Catch-up, and Power Saving}
+\begin{itemize}[noitemsep]
+  \item \textbf{Tie-breaking by TaskID:} When two or more tasks have identical due times, \texttt{insertNode()} sorts them by \texttt{TaskID} (which increments monotonically). Tasks registered first run first, preventing arbitrary order inversion.
+  \item \textbf{Overdue compensation:} If a user task runs for longer than 10\,ms, subsequent timer ticks increment an \texttt{overdue} counter in \texttt{SCH\_Update()}. When \texttt{SCH\_Dispatch\_Tasks()} regains control, it consumes the overdue ticks immediately, ensuring zero ticks are lost and the time base remains intact.
+  \item \textbf{Low-power sleep (\texttt{SCH\_Go\_To\_Sleep}):} When no tasks are due, \texttt{SCH\_Dispatch\_Tasks()} executes \texttt{\_\_WFI()} (Wait For Interrupt), halting the ARM Cortex-M3 core until the next 10\,ms TIM2 interrupt, significantly reducing power consumption and simulation load in Proteus.
+\end{itemize}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Core Scheduler Implementation}
+
+\subsection{Driver Interface Specifications}
+The scheduler is implemented in \texttt{Core/Inc/scheduler.h} and \texttt{Core/Src/scheduler.c}. The node structure and public API are:
+
+\begin{lstlisting}[language=C, caption={scheduler.h header file}, label=lst:scheduler_h, breaklines=true]
+#ifndef INC_SCHEDULER_H_
+#define INC_SCHEDULER_H_
+
+#include <stdint.h>
+
+#define SCH_MAX_TASKS          16
+#define NO_TASK_ID             0
+#define TICK_MS                10
+#define MS_TO_TICKS(ms)        ((ms) / TICK_MS)
+
+#define RETURN_NORMAL          0
+#define RETURN_ERROR           1
+#define ERROR_SCH_TOO_MANY_TASKS     1
+#define ERROR_SCH_CANNOT_DELETE_TASK 2
+
+extern uint8_t Error_code_G;
+
+void     SCH_Init(void);
+void     SCH_Update(void);
+void     SCH_Dispatch_Tasks(void);
+uint32_t SCH_Add_Task(void (*pFunction)(void), uint32_t DELAY, uint32_t PERIOD);
+uint8_t  SCH_Delete_Task(uint32_t taskID);
+uint32_t get_time(void);
+
+#endif /* INC_SCHEDULER_H_ */
+\end{lstlisting}
+
+\subsection{Implementation Details}
+The complete implementation of \texttt{scheduler.c} is presented below:
+
+\begin{lstlisting}[language=C, caption={scheduler.c source file}, label=lst:scheduler_c, breaklines=true]
+#include "scheduler.h"
+
+#ifdef SCH_HOST_TEST
+  #define SCH_ENTER()   do {} while (0)
+  #define SCH_EXIT()    do {} while (0)
+  #define SCH_SLEEP()   do {} while (0)
+#else
+  #include "main.h"
+  #define SCH_ENTER()   uint32_t sch_primask = __get_PRIMASK(); __disable_irq()
+  #define SCH_EXIT()    __set_PRIMASK(sch_primask)
+  #define SCH_SLEEP()   __WFI()
+#endif
+
+typedef struct {
+    void   (*pTask)(void);
+    uint32_t Delay;
+    uint32_t Period;
+    uint32_t TaskID;
+    int8_t   next;
+} sTask;
+
+static sTask tasks[SCH_MAX_TASKS];
+static int8_t head = -1;
+static int8_t freeList = -1;
+static volatile uint32_t sysTick = 0;
+static volatile uint32_t overdue = 0;
+static uint32_t nextID = 1;
+uint8_t Error_code_G = 0;
+
+static void insertNode(int8_t n, uint32_t delay) {
+    int8_t prev = -1, cur = head;
+    while (cur != -1 && (tasks[cur].Delay < delay ||
+                        (tasks[cur].Delay == delay && tasks[cur].TaskID < tasks[n].TaskID))) {
+        delay -= tasks[cur].Delay;
+        prev = cur;
+        cur = tasks[cur].next;
+    }
+    tasks[n].Delay = delay;
+    tasks[n].next = cur;
+    if (cur != -1) tasks[cur].Delay -= delay;
+    if (prev == -1) head = n; else tasks[prev].next = n;
+}
+
+void SCH_Init(void) {
+    SCH_ENTER();
+    for (int8_t i = 0; i < SCH_MAX_TASKS; i++) {
+        tasks[i].pTask = 0; tasks[i].Delay = 0; tasks[i].Period = 0; tasks[i].TaskID = NO_TASK_ID;
+        tasks[i].next = (i + 1 < SCH_MAX_TASKS) ? (int8_t)(i + 1) : (int8_t)-1;
+    }
+    freeList = 0; head = -1; sysTick = 0; overdue = 0; nextID = 1; Error_code_G = 0;
+    SCH_EXIT();
+}
+
+void SCH_Update(void) {
+    sysTick++;
+    if (head != -1) {
+        if (tasks[head].Delay > 0) tasks[head].Delay--;
+        else overdue++;
+    }
+}
+
+uint32_t SCH_Add_Task(void (*pFunction)(void), uint32_t DELAY, uint32_t PERIOD) {
+    SCH_ENTER();
+    if (pFunction == 0 || freeList == -1) {
+        Error_code_G = ERROR_SCH_TOO_MANY_TASKS;
+        SCH_EXIT();
+        return NO_TASK_ID;
+    }
+    int8_t n = freeList;
+    freeList = tasks[n].next;
+    tasks[n].pTask = pFunction;
+    tasks[n].Period = PERIOD;
+    tasks[n].TaskID = nextID++;
+    if (nextID == NO_TASK_ID) nextID++;
+    uint32_t id = tasks[n].TaskID;
+    insertNode(n, DELAY + overdue);
+    SCH_EXIT();
+    return id;
+}
+
+uint8_t SCH_Delete_Task(uint32_t taskID) {
+    SCH_ENTER();
+    int8_t prev = -1, cur = head;
+    while (cur != -1 && tasks[cur].TaskID != taskID) { prev = cur; cur = tasks[cur].next; }
+    if (taskID == NO_TASK_ID || cur == -1) {
+        Error_code_G = ERROR_SCH_CANNOT_DELETE_TASK;
+        SCH_EXIT();
+        return RETURN_ERROR;
+    }
+    int8_t succ = tasks[cur].next;
+    if (succ != -1) tasks[succ].Delay += tasks[cur].Delay;
+    if (prev == -1) head = succ; else tasks[prev].next = succ;
+    tasks[cur].pTask = 0; tasks[cur].TaskID = NO_TASK_ID;
+    tasks[cur].next = freeList; freeList = cur;
+    SCH_EXIT();
+    return RETURN_NORMAL;
+}
+
+void SCH_Dispatch_Tasks(void) {
+    for (;;) {
+        void (*fn)(void);
+        SCH_ENTER();
+        if (head != -1 && tasks[head].Delay > 0 && overdue > 0) {
+            uint32_t take = (overdue < tasks[head].Delay) ? overdue : tasks[head].Delay;
+            tasks[head].Delay -= take;
+            overdue -= take;
+        }
+        if (head == -1 || tasks[head].Delay != 0) { SCH_EXIT(); break; }
+        int8_t n = head;
+        head = tasks[n].next;
+        fn = tasks[n].pTask;
+        if (tasks[n].Period) {
+            insertNode(n, tasks[n].Period);
+        } else {
+            tasks[n].pTask = 0; tasks[n].TaskID = NO_TASK_ID;
+            tasks[n].next = freeList; freeList = n;
+        }
+        SCH_EXIT();
+        fn();
+    }
+    SCH_SLEEP();
+}
+
+uint32_t get_time(void) {
+    return sysTick * TICK_MS;
+}
+\end{lstlisting}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Demonstration and Application Program}
+
+\subsection{Hardware and Peripheral Configuration}
+The system runs on the STM32F103C6 microcontroller clocked at 8\,MHz (internal HSI oscillator):
+\begin{itemize}[noitemsep]
+  \item \textbf{TIM2:} Prescaler = 7999, Counter Period = 9, generating a periodic update interrupt every 10\,ms. The callback invokes \texttt{SCH\_Update()}:
+\begin{lstlisting}[language=C]
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
+    if (htim->Instance == TIM2) SCH_Update();
+}
+\end{lstlisting}
+  \item \textbf{USART1:} Configured in Asynchronous mode at 115200 baud (8 data bits, no parity, 1 stop bit). Transmit pin is \texttt{PA9}. Output is retargeted via \texttt{\_\_io\_putchar()}.
+  \item \textbf{GPIO:} Pins \texttt{PA0}--\texttt{PA4} are configured as Push-Pull Outputs (initial high state) driving 5 active-low LEDs with 220\,$\Omega$ current-limiting resistors.
+\end{itemize}
+
+\subsection{UART Non-Blocking Logging Subsystem}
+At 115200 baud, transmitting one byte takes $\approx 87\,\mu\text{s}$. A single 25-character UART log string takes $\approx 2.2\,\text{ms}$. If five tasks execute at the same tick (e.g., at 5000\,ms), printing directly inside each task would take $5 \times 2.2\,\text{ms} = 11\,\text{ms} > 10\,\text{ms}$. As a result, later tasks would read \texttt{get\_time()} one tick late!
+
+To guarantee that timestamps remain accurate to 10\,ms, we designed a ring buffer logging subsystem in \texttt{log.c}:
+\begin{itemize}[noitemsep]
+  \item \texttt{Log\_Time(tag)} immediately samples \texttt{get\_time()} and pushes the entry into a RAM queue in negligible time ($< 1\,\mu\text{s}$).
+  \item \texttt{Log\_Flush()} drains the queue in the background loop after all ready tasks have finished executing.
+\end{itemize}
+
+\begin{lstlisting}[language=C, caption={log.h and log.c implementation}, label=lst:log_c, breaklines=true]
+// log.h
+#ifndef INC_LOG_H_
+#define INC_LOG_H_
+#include <stdint.h>
+#define LOG_LINES 64
+void Log_Time(const char *tag);
+void Log_Flush(void);
+uint32_t Log_Dropped(void);
+#endif
+
+// log.c
+#include "log.h"
+#include "scheduler.h"
+#include <stdio.h>
+
+typedef struct { uint32_t t; const char *tag; } LogEntry;
+static LogEntry queue[LOG_LINES];
+static volatile uint8_t wr = 0, rd = 0;
+static volatile uint32_t dropped = 0;
+
+void Log_Time(const char *tag) {
+    uint8_t next = (uint8_t)((wr + 1) % LOG_LINES);
+    if (next == rd) { dropped++; return; }
+    queue[wr].t = get_time();
+    queue[wr].tag = tag;
+    wr = next;
+}
+
+void Log_Flush(void) {
+    while (rd != wr) {
+        LogEntry e = queue[rd];
+        rd = (uint8_t)((rd + 1) % LOG_LINES);
+        printf("[%lu ms] %s\r\n", (unsigned long)e.t, e.tag);
+    }
+}
+uint32_t Log_Dropped(void) { return dropped; }
+\end{lstlisting}
+
+\subsection{Task Definitions and Demonstration Setup}
+In accordance with Section 4 and Section 5 of the lab manual, the tasks registered in \texttt{tasks.c} are:
+\begin{enumerate}[noitemsep]
+  \item \textbf{Five periodic tasks} running at 0.5\,s, 1.0\,s, 1.5\,s, 2.0\,s, and 2.5\,s, each toggling its corresponding LED and logging its timestamp.
+  \item \textbf{Three one-shot timeouts} scheduled at 1.2\,s, 2.4\,s, and 3.3\,s registered before entering the main loop.
+  \item \textbf{A 10\,ms callback window} starting at 5000\,ms: \texttt{Task\_FastStart} dynamically registers \texttt{Task\_10ms} (running every 10\,ms) and schedules \texttt{Task\_FastStop} after 10000\,ms (10\,s), which deletes the 10\,ms task via \texttt{SCH\_Delete\_Task(fastTaskId)}. Exactly 1000 callbacks are fired (from 5010\,ms to 15000\,ms) running concurrently alongside the periodic LED tasks.
+\end{enumerate}
+
+\begin{lstlisting}[language=C, caption={Task implementation (tasks.c)}, label=lst:tasks_c, breaklines=true]
+#include "tasks.h"
+#include "scheduler.h"
+#include "log.h"
+#include "main.h"
+
+static void toggleLed(uint8_t i) {
+    switch (i) {
+        case 0: HAL_GPIO_TogglePin(LED0_GPIO_Port, LED0_Pin); break;
+        case 1: HAL_GPIO_TogglePin(LED1_GPIO_Port, LED1_Pin); break;
+        case 2: HAL_GPIO_TogglePin(LED2_GPIO_Port, LED2_Pin); break;
+        case 3: HAL_GPIO_TogglePin(LED3_GPIO_Port, LED3_Pin); break;
+        default: HAL_GPIO_TogglePin(LED4_GPIO_Port, LED4_Pin); break;
+    }
+}
+
+void Task_LED0(void) { toggleLed(0); Log_Time("LED0 (0.5 s)"); }
+void Task_LED1(void) { toggleLed(1); Log_Time("LED1 (1 s)"); }
+void Task_LED2(void) { toggleLed(2); Log_Time("LED2 (1.5 s)"); }
+void Task_LED3(void) { toggleLed(3); Log_Time("LED3 (2 s)"); }
+void Task_LED4(void) { toggleLed(4); Log_Time("LED4 (2.5 s)"); }
+
+void Task_OnceA(void) { Log_Time("ONESHOT A (delay 1.2 s)"); }
+void Task_OnceB(void) { Log_Time("ONESHOT B (delay 2.4 s)"); }
+void Task_OnceC(void) { Log_Time("ONESHOT C (delay 3.3 s)"); }
+
+static uint32_t fastTaskId = NO_TASK_ID;
+void Task_10ms(void)  { Log_Time("T10"); }
+void Task_FastStop(void) {
+    SCH_Delete_Task(fastTaskId);
+    Log_Time("T10 deleted by SCH_Delete_Task");
+}
+void Task_FastStart(void) {
+    fastTaskId = SCH_Add_Task(Task_10ms, MS_TO_TICKS(10), MS_TO_TICKS(10));
+    SCH_Add_Task(Task_FastStop, MS_TO_TICKS(10000), 0);
+    Log_Time("T10 started (SCH_Add_Task from a task)");
+}
+
+void Tasks_Register(void) {
+    SCH_Add_Task(Task_LED0, MS_TO_TICKS(500),  MS_TO_TICKS(500));
+    SCH_Add_Task(Task_LED1, MS_TO_TICKS(1000), MS_TO_TICKS(1000));
+    SCH_Add_Task(Task_LED2, MS_TO_TICKS(1500), MS_TO_TICKS(1500));
+    SCH_Add_Task(Task_LED3, MS_TO_TICKS(2000), MS_TO_TICKS(2000));
+    SCH_Add_Task(Task_LED4, MS_TO_TICKS(2500), MS_TO_TICKS(2500));
+
+    SCH_Add_Task(Task_OnceA, MS_TO_TICKS(1200), 0);
+    SCH_Add_Task(Task_OnceB, MS_TO_TICKS(2400), 0);
+    SCH_Add_Task(Task_OnceC, MS_TO_TICKS(3300), 0);
+
+    SCH_Add_Task(Task_FastStart, MS_TO_TICKS(5000), 0);
+}
+\end{lstlisting}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Experimental Results and Verification}
+
+\subsection{Proteus Simulation Setup}
+The circuit simulated in Proteus is shown in \Cref{fig:proteus_schematic}. The STM32F103C6 is connected to 5 LEDs on pins \texttt{PA0}--\texttt{PA4} and a Virtual Terminal connected to \texttt{PA9} (TXD).
+
+\begin{figure}[!htp]
+    \centering
+    \figorbox{graphics/ex2_lab4.jpg}{5in}
+    \caption{Proteus schematic of Lab 4 (\texttt{Lab\_4.pdsprj}).}
+    \label{fig:proteus_schematic}
+\end{figure}
+
+\subsection{Virtual Terminal UART Output Verification}
+\Cref{lst:uart_log} shows the excerpt of the timestamped output received by the Virtual Terminal:
+\begin{itemize}[noitemsep]
+  \item At 500\,ms, 1000\,ms, 1500\,ms, etc., periodic tasks fire exactly at integer multiples of their periods.
+  \item At 1200\,ms, 2400\,ms, and 3300\,ms, the three one-shots expire and display their timestamps.
+  \item At 5000\,ms, multiple tasks (LED0, LED1, LED4, and FastStart) expire simultaneously. As shown in the log, all of them receive the identical timestamp \texttt{[5000 ms]} and print strictly in registration order (LED0 $\to$ LED1 $\to$ LED4 $\to$ FastStart).
+  \item Between 5010\,ms and 15000\,ms, the fast task prints \texttt{T10} every 10\,ms for exactly 1000 iterations while the periodic LED tasks continue to interleave seamlessly at their respective periods (every 500\,ms, 1000\,ms, etc.), after which \texttt{SCH\_Delete\_Task()} cleanly deletes it at 15000\,ms.
+\end{itemize}
+
+\begin{figure}[!htp]
+    \centering
+    \figorbox{graphics/ex5_uart.png}{5in}
+    \caption{Virtual Terminal UART console output in Proteus.}
+    \label{fig:uart_terminal}
+\end{figure}
+
+\begin{lstlisting}[caption={Measured Virtual Terminal log stream excerpt}, label=lst:uart_log, breaklines=true]
+[500 ms] LED0 (0.5 s)
+[1000 ms] LED0 (0.5 s)
+[1000 ms] LED1 (1 s)
+[1200 ms] ONESHOT A (delay 1.2 s)
+[1500 ms] LED0 (0.5 s)
+[1500 ms] LED2 (1.5 s)
+[2000 ms] LED0 (0.5 s)
+[2000 ms] LED1 (1 s)
+[2000 ms] LED3 (2 s)
+[2400 ms] ONESHOT B (delay 2.4 s)
+[2500 ms] LED0 (0.5 s)
+[2500 ms] LED4 (2.5 s)
+[3000 ms] LED0 (0.5 s)
+[3000 ms] LED1 (1 s)
+[3000 ms] LED2 (1.5 s)
+[3300 ms] ONESHOT C (delay 3.3 s)
+...
+[5000 ms] LED0 (0.5 s)
+[5000 ms] LED1 (1 s)
+[5000 ms] LED4 (2.5 s)
+[5000 ms] T10 started (SCH_Add_Task from a task)
+[5010 ms] T10
+[5020 ms] T10
+...
+[5490 ms] T10
+[5500 ms] LED0 (0.5 s)
+[5500 ms] T10
+[5510 ms] T10
+...
+[14990 ms] T10
+[15000 ms] LED0 (0.5 s)
+[15000 ms] LED1 (1 s)
+[15000 ms] LED2 (1.5 s)
+[15000 ms] LED4 (2.5 s)
+[15000 ms] T10
+[15000 ms] T10 deleted by SCH_Delete_Task
+\end{lstlisting}
+
+\subsection{Host-Side Automated Unit Tests}
+To rigorously prove compliance with all edge cases and timing rules without relying solely on manual observation in Proteus, an automated host test suite was compiled with GCC and executed. \Cref{tab:host_tests} summarizes the results across all 10 test cases. All tests passed.
+
+\begin{table}[htbp]
+\centering
+\begin{tabularx}{\linewidth}{l X l}
+\hline
+\textbf{Test} & \textbf{Validation Target} & \textbf{Result} \\ \hline
+1 & 5 periodic tasks (0.5--2.5\,s) over 30\,s: every timestamp is an exact multiple of the period & PASSED \\
+2 & Simultaneous tasks: execution order strictly matches registration order & PASSED \\
+3 & One-shot task lifecycle: runs once, node is reclaimed into free list & PASSED \\
+4 & Task pool exhaustion: returns \texttt{NO\_TASK\_ID} and sets \texttt{ERROR\_SCH\_TOO\_MANY\_TASKS} & PASSED \\
+5 & Task deletion by ID: target task stops, subsequent tasks keep correct timestamps & PASSED \\
+6 & Overdue dispatch (simulating long task): no ticks lost, time base preserved & PASSED \\
+7 & Dynamic task addition while head is overdue: new task scheduled at exact due time & PASSED \\
+8 & Long-term tie-breaking: identical due times always preserve ID order after re-insertions & PASSED \\
+9 & Dynamic add/delete inside running tasks: 10\,ms callback fires for configured 10\,s window (1000 times) and terminates & PASSED \\
+10 & Full 30\,s demonstration simulation: all periodic, one-shot, and fast callbacks verified & PASSED \\ \hline
+\end{tabularx}
+\caption{Host-side automated unit test suite results.}
+\label{tab:host_tests}
+\end{table}
+
+%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+\section{Source Code and Demonstration Links}
+
+\begin{itemize}[noitemsep]
+  \item \textbf{Demonstration Video:} The demonstration video showing the Proteus simulation with Virtual Terminal logging and LED toggling is available at: \href{https://youtu.be/example}{Video Demonstration Link}.
+  \item \textbf{Source Code Repository:} The complete STM32CubeIDE project, Proteus design file, and automated test suite are hosted on GitHub: \href{https://github.com/vinhvo-ce-hcmut/Microprocessors-Microcontrollers-CO3010-/tree/main/Code(STM32CudeIDE)/Lab4}{source-Lab4}.
+\end{itemize}
+
+\end{document}

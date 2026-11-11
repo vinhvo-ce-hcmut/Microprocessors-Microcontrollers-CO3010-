@@ -1,0 +1,3 @@
+log.c:20:6:Log_Time	32	static
+log.c:28:6:Log_Flush	16	static
+log.c:36:10:Log_Dropped	4	static

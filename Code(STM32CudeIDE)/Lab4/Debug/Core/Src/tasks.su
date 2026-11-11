@@ -1,0 +1,13 @@
+tasks.c:9:13:toggleLed	16	static
+tasks.c:32:6:Task_LED0	8	static
+tasks.c:36:6:Task_LED1	8	static
+tasks.c:40:6:Task_LED2	8	static
+tasks.c:44:6:Task_LED3	8	static
+tasks.c:48:6:Task_LED4	8	static
+tasks.c:54:6:Task_OnceA	8	static
+tasks.c:55:6:Task_OnceB	8	static
+tasks.c:56:6:Task_OnceC	8	static
+tasks.c:62:6:Task_10ms	8	static
+tasks.c:63:6:Task_FastStop	8	static
+tasks.c:67:6:Task_FastStart	8	static
+tasks.c:74:6:Tasks_Register	8	static
