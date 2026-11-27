@@ -1,0 +1,2 @@
+uart_communication.c:16:13:send_packet	16	static
+uart_communication.c:21:6:uart_communication_fsm	16	static

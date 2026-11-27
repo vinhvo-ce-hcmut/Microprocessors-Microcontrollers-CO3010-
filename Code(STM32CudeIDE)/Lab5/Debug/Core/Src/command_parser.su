@@ -1,0 +1,2 @@
+command_parser.c:11:13:parser_step	16	static
+command_parser.c:36:6:command_parser_fsm	16	static
